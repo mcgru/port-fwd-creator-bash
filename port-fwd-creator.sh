@@ -50,6 +50,11 @@
 #                          (ни systemd, ни openrc): удобно для разовых проверок
 #       --check            только проверить, настроен ли туннель (ничего не меняет)
 #       --history          показать все успешные создания из history.success
+#   -g, --generate         сгенерировать файл сервиса и напечатать его: systemd
+#                          unit либо openrc init.d и conf.d. Ни по ssh не ходит,
+#                          ни на хостах ничего не меняет, ни в историю не пишет;
+#                          --run/--last только читает. Менеджер выбирается
+#                          --systemd (по умолчанию) или --openrc
 #       --from <адрес>     адрес host1 вместо первого аргумента; опция сильнее
 #                          аргумента, поэтому при расхождении берётся она
 #       --to <адрес>       адрес host2 вместо второго аргумента
@@ -84,14 +89,14 @@
 set -Eeuo pipefail
 
 SCRIPT_NAME=${0##*/}
-SCRIPT_VERSION='0.1.0'
+SCRIPT_VERSION='0.2.0'
 SCRIPT_PATH=$0
 ORIG_ARGS=("$@")
 
 # Набор опций для getopt: им же канонизируются аргументы из истории
 # (--run/--last), поэтому список живёт в одном месте.
-OPT_SHORT='hvdfo:LlRr:n:k:K:O:'
-OPT_LONG='help,version,dry-run,verbose,force,local,remote,systemd,openrc,no-persist,teardown,remove,check,history,name:,key:,ctrl-key:,ctrl-ssh-option:,ssh-option:,from:,to:,run:,last:'
+OPT_SHORT='hvdgfo:LlRr:n:k:K:O:'
+OPT_LONG='help,version,dry-run,verbose,generate,force,local,remote,systemd,openrc,no-persist,teardown,remove,check,history,name:,key:,ctrl-key:,ctrl-ssh-option:,ssh-option:,from:,to:,run:,last:'
 
 # -----------------------------------------------------------------------------
 # Глобальное состояние (заполняется разбором аргументов и по ходу работы)
@@ -110,6 +115,7 @@ CTRL_KEY=''           # ключ контроллера для заходов н
 CTRL_EXTRA=()         # доп. -o для заходов контроллера
 EXTRA_OPTS=()
 DRY_RUN=0
+GENERATE=0            # --generate: только напечатать файл сервиса
 VERBOSE=0
 FORCE=0
 TEARDOWN=0
@@ -450,6 +456,7 @@ parse_args() {
             -h|--help)    usage; exit 0 ;;
             --version)    printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
             -d|--dry-run) DRY_RUN=1 ;;
+            -g|--generate) GENERATE=1 ;;
             -v|--verbose) VERBOSE=1 ;;
             -f|--force)   FORCE=1 ;;
             --teardown|--remove) TEARDOWN=1 ;;
@@ -498,6 +505,23 @@ parse_args() {
         die "конфликт: --run и --last по-разному выбирают запись из истории"
     fi
 
+    # --generate -- самостоятельный режим: печатает только файл сервиса.
+    # С --run/--last он совместим (история только читается), с действиями -- нет.
+    if (( GENERATE )); then
+        if (( HISTORY )); then
+            die "--generate несовместим с --history"
+        fi
+        if (( CHECK )); then
+            die "--generate несовместим с --check"
+        fi
+        if (( TEARDOWN )); then
+            die "--generate несовместим с --teardown"
+        fi
+        if (( DRY_RUN )); then
+            die "--generate уже печатает файл сервиса: --dry-run не нужен"
+        fi
+    fi
+
     # --history -- самостоятельный режим: читает файл на контроллере и выходит.
     if (( HISTORY )); then
         if (( ${#POSITIONAL[@]} > 0 )); then
@@ -513,7 +537,10 @@ parse_args() {
     fi
 
     # Режим фиксируем до проверки аргументов: неудачный запуск тоже интересен в истории.
-    if (( CHECK )); then
+    if (( GENERATE )); then
+        # -g ничего не меняет, поэтому и в историю не попадает.
+        RUN_MODE=''
+    elif (( CHECK )); then
         if (( TEARDOWN )); then
             die "конфликт: --check и --teardown"
         fi
@@ -598,16 +625,23 @@ parse_args() {
 
     # Заходы контроллера на хосты: если в ssh-агенте много ключей, sshd успевает
     # выдать MaxAuthTries раньше, чем дойдёт до нужного. Явный ключ + IdentitiesOnly
-    # режет перебор до одного кандидата.
+    # режет перебор до одного кандидата. В режиме --generate ssh-заходов нет,
+    # поэтому -K/-O не нужны и не проверяются.
     local x
-    if [[ -n $CTRL_KEY ]]; then
-        CTRL_KEY=${CTRL_KEY/#\~/$HOME}
-        [[ -r $CTRL_KEY ]] || die "ключ контроллера не читается: $CTRL_KEY"
-        CTRL_SSH_OPTS+=(-o IdentitiesOnly=yes -i "$CTRL_KEY")
+    if (( GENERATE )); then
+        if [[ -n $CTRL_KEY || ${#CTRL_EXTRA[@]} -gt 0 ]]; then
+            warn "режим --generate не ходит по ssh: -K/-O не используются"
+        fi
+    else
+        if [[ -n $CTRL_KEY ]]; then
+            CTRL_KEY=${CTRL_KEY/#\~/$HOME}
+            [[ -r $CTRL_KEY ]] || die "ключ контроллера не читается: $CTRL_KEY"
+            CTRL_SSH_OPTS+=(-o IdentitiesOnly=yes -i "$CTRL_KEY")
+        fi
+        for x in "${CTRL_EXTRA[@]}"; do
+            CTRL_SSH_OPTS+=(-o "$x")
+        done
     fi
-    for x in "${CTRL_EXTRA[@]}"; do
-        CTRL_SSH_OPTS+=(-o "$x")
-    done
 }
 
 # Каноническое имя опции, как его отдаёт getopt (один токен на опцию), и
@@ -617,6 +651,7 @@ opt_name() {
         -h|--help)            printf 'help' ;;
         --version)            printf 'version' ;;
         -d|--dry-run)         printf 'dry-run' ;;
+        -g|--generate)        printf 'generate' ;;
         -v|--verbose)         printf 'verbose' ;;
         -f|--force)           printf 'force' ;;
         -L|-l|--local)        printf 'direction L' ;;
@@ -720,6 +755,7 @@ run_from_history() {
     head=${best%"$tail"}
     pre=${head%"$SCRIPT_NAME"}
     pre=${pre%"${pre##*[[:space:]]}"}
+# mc "
     cmdline=${best:${#pre}}
     cmdline=${cmdline%% | *}
     [[ -n $cmdline ]] || die "не нашёл команду в строке истории: $best"
@@ -826,8 +862,9 @@ run_from_history() {
     printf '\nКоманда с учётом текущих опций:\n\n  ' >&2
     show_cmd "$SCRIPT_PATH" "${merged[@]}" >&2
 
-    # --dry-run и --check ничего не меняют, поэтому подтверждение не нужно.
-    if (( DRY_RUN || CHECK )); then
+    # --dry-run, --check и --generate ничего не меняют, поэтому подтверждение
+    # не нужно.
+    if (( DRY_RUN || CHECK || GENERATE )); then
         exec "$SCRIPT_PATH" "${merged[@]}"
     fi
 
@@ -876,7 +913,9 @@ resolve_ssh_config() {
 }
 
 resolve_endpoints() {
-    step "Разрешаю хосты через ssh -G"
+    if (( ! GENERATE )); then
+        step "Разрешаю хосты через ssh -G"
+    fi
 
     local info pj
     if ! info=$(resolve_ssh_config "$E1_HOST"); then
@@ -932,6 +971,24 @@ setup_forward() {
     # куда пускать (-L, permitopen) или что разрешать слушать (-R, permitlisten).
     PERMIT_VALUE="$(fmt_addr "$NET_IP2"):${E2_PORT}"
     PERMIT_OPTS="restrict,port-forwarding,${PERMIT_KIND}=\"${PERMIT_VALUE}\""
+}
+
+# Заглушки для режимов, которые не заходят по ssh: настоящие HOME, путь к ssh
+# и имена пользователей узнаются только на хостах. Путь ключа разворачивается
+# так же, как его поймёт stage_key на host1.
+use_placeholders() {
+    H1_HOME=${H1_HOME:-'<HOME>'}
+    if [[ -n $KEY_PATH ]]; then
+        case $KEY_PATH in
+            '~/'*) H1_KEY_PATH="${H1_HOME}/${KEY_PATH#\~/}" ;;
+            /*)    H1_KEY_PATH=$KEY_PATH ;;
+            *)     H1_KEY_PATH="${H1_HOME}/.ssh/$KEY_PATH" ;;
+        esac
+    else
+        H1_KEY_PATH="$H1_HOME/.ssh/id_ed25519"
+    fi
+    H1_USER=${H1_USER:-'<u1>'}
+    H2_USER=${H2_USER:-'<u2>'}
 }
 
 print_plan() {
@@ -2054,6 +2111,29 @@ print_dry_run() {
 }
 
 # -----------------------------------------------------------------------------
+# --generate: только напечатать файл сервиса, ничего не меняя
+#
+# Заголовки идут в stderr, тела файлов -- в stdout, чтобы вывод можно было
+# перенаправить в файл. Для openrc печатаются оба файла через пустую строку.
+# -----------------------------------------------------------------------------
+generate_service() {
+    use_placeholders
+    build_ssh_args
+
+    if [[ $INIT_SYSTEM == systemd ]]; then
+        printf 'systemd --user: ~/.config/systemd/user/%s.service\n\n' "$NAME" >&2
+        build_systemd_unit | sed 's|__SSH_BIN__|<SSH_BIN>|'
+    else
+        printf 'openrc init: ~/.local/share/%s/init.d/%s\n\n' "$NAME" "$NAME" >&2
+        build_openrc_init
+        printf '\n'
+        printf 'openrc conf: ~/.local/share/%s/conf.d/%s\n\n' "$NAME" "$NAME" >&2
+        build_openrc_conf | sed 's|__SSH_BIN__|<SSH_BIN>|'
+    fi
+    printf '\nЗаглушки <HOME>, <SSH_BIN>, <u1>, <u2> подставляются при настройке на host1.\n' >&2
+}
+
+# -----------------------------------------------------------------------------
 # --history: показать все успешные создания туннелей из history.success
 # -----------------------------------------------------------------------------
 print_history() {
@@ -2095,6 +2175,12 @@ main() {
 
     resolve_endpoints
     setup_forward
+
+    if (( GENERATE )); then
+        generate_service
+        return 0
+    fi
+
     print_plan
 
     if (( CHECK )); then
@@ -2104,10 +2190,7 @@ main() {
 
     if (( DRY_RUN )); then
         # для наглядности подставляем заглушки вместо того, что узнаём по ssh
-        H1_HOME=${H1_HOME:-'<HOME>'}
-        H1_KEY_PATH=${H1_KEY_PATH:-"$H1_HOME/.ssh/id_ed25519"}
-        H1_USER=${H1_USER:-'<u1>'}
-        H2_USER=${H2_USER:-'<u2>'}
+        use_placeholders
         build_ssh_args
         print_dry_run
         return 0

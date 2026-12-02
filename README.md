@@ -98,6 +98,29 @@ and the exact ssh command it uses.
 ./port-fwd-creator.sh sss::18080 -L ttt::22 -n my-tunnel -k ~/.ssh/id_tunnel
 ```
 
+### Generate the service file: --generate
+
+`-g/--generate` only prints the service file and changes nothing: no SSH
+sessions, no key or `authorized_keys` edits, no service creation, no history
+records. The manager is chosen by `--systemd` (default) or `--openrc`.
+
+```bash
+# systemd --user unit
+./port-fwd-creator.sh sss::18080 -L ttt::22 -g
+
+# openrc files: init.d and conf.d
+./port-fwd-creator.sh sss::18080 -L ttt::22 -g --openrc
+
+# the file for a historical run with current overrides
+./port-fwd-creator.sh --run 59 -g --to ttt:172.17.0.1:4444
+```
+
+File bodies go to stdout; path headers and notes go to stderr. Values unknown
+locally stay as `<HOME>`, `<SSH_BIN>`, `<u1>`, `<u2>` placeholders; a real run
+substitutes them. With `--run/--last` the history is only read and no
+`Run? [Y/n]` prompt is shown. The option is incompatible with `--check`,
+`--teardown`, `--history` and `--dry-run`.
+
 ### Endpoints via options
 
 `--from` and `--to` take the same `[user@]host[:ip]:port` value and are
@@ -236,6 +259,8 @@ On the control machine, under `~/.local/share/port-fwd-creator/`
 
 Both files store the full command line with the direction normalized to
 `-L`/`-R`. `--history` prints `history.success`; `--run` reads it.
+`--generate` writes no history at all: neither `history.run` nor
+`history.success`.
 
 ## Notes and limitations
 
